@@ -1,0 +1,13 @@
+.git
+.vscode
+.venv
+__pycache__
+*.pyc
+*.pyo
+*.log
+trace.log
+gpp_out.txt
+gpp_err.txt
+cpp_app/othello_app.exe
+build
+.pytest_cache

@@ -1,0 +1,45 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# C/C++ build artifacts
+build/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dll
+*.dylib
+*.exe
+*.out
+othello_app
+
+# Local/editor files
+.vscode/
+.idea/
+*.swp
+
+# Logs and traces
+*.log
+trace.log
+gpp_out.txt
+gpp_err.txt
+
+# Runtime/training artifacts
+training_report.md
+python_ai/training_state.json
+python_ai/nn_latest.pt
+python_ai/nn_best.pt
+othello_model_weights.txt
+
+# OS files
+.DS_Store
+Thumbs.db
