@@ -51,6 +51,12 @@ class TrainingConfig:
     arena_games: int
     arena_opening_plies: int    # random opening plies per arena game (diversity)
     value_target_blend: float   # value target = blend*outcome + (1-blend)*root_Q
+    fpu_reduction: float        # first-play-urgency reduction for PUCT search
+    use_tree_reuse: bool        # carry chosen subtree into the next self-play move
+    use_gumbel: bool            # use Gumbel AlphaZero search + improved-policy target
+    gumbel_max_considered: int
+    gumbel_c_visit: float
+    gumbel_c_scale: float
     batch_size: int
     epochs: int
     learning_rate: float
@@ -162,6 +168,11 @@ def play_match(
                     c_puct=cfg.c_puct,
                     dirichlet_alpha=cfg.dirichlet_alpha,
                     dirichlet_epsilon=0.0,
+                    fpu_reduction=cfg.fpu_reduction,
+                    use_gumbel=cfg.use_gumbel,
+                    gumbel_max_considered=cfg.gumbel_max_considered,
+                    gumbel_c_visit=cfg.gumbel_c_visit,
+                    gumbel_c_scale=cfg.gumbel_c_scale,
                 ),
                 device=cfg.device,
                 add_root_noise=False,
@@ -298,6 +309,19 @@ def parse_args() -> argparse.Namespace:
                         help="Value target = blend*game_outcome + (1-blend)*MCTS_root_value. "
                              "1.0 = pure outcome (AlphaZero); lower cuts target variance "
                              "(KataGo-style). 0.5 is a safe, well-tested middle.")
+    parser.add_argument("--fpu-reduction", type=float, default=0.2,
+                        help="First-play-urgency reduction for PUCT search. Sharpens search "
+                             "per simulation; 0 restores the old optimistic behaviour.")
+    parser.add_argument("--no-tree-reuse", action="store_true",
+                        help="Disable carrying the chosen subtree into the next self-play move.")
+    parser.add_argument("--use-gumbel", action="store_true",
+                        help="Use Gumbel AlphaZero search (Sequential Halving + improved-policy "
+                             "target). Strong at low sim counts, but A/B test strength before a "
+                             "trusted long run.")
+    parser.add_argument("--gumbel-max-considered", type=int, default=16,
+                        help="Max root actions considered by Gumbel Sequential Halving.")
+    parser.add_argument("--gumbel-c-visit", type=float, default=50.0)
+    parser.add_argument("--gumbel-c-scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=512)
     # With a replay buffer, 1 pass/iter means each sample is reused ~replay_window
     # times over its lifetime. More epochs over the buffer overfits to self-play targets.
@@ -378,6 +402,12 @@ def main() -> None:
         arena_games=max(2, args.arena_games),
         arena_opening_plies=max(0, args.arena_opening_plies),
         value_target_blend=min(1.0, max(0.0, args.value_target_blend)),
+        fpu_reduction=max(0.0, args.fpu_reduction),
+        use_tree_reuse=not args.no_tree_reuse,
+        use_gumbel=args.use_gumbel,
+        gumbel_max_considered=max(2, args.gumbel_max_considered),
+        gumbel_c_visit=args.gumbel_c_visit,
+        gumbel_c_scale=args.gumbel_c_scale,
         batch_size=max(16, args.batch_size),
         epochs=max(1, args.epochs),
         learning_rate=max(1e-6, args.lr),
@@ -420,6 +450,12 @@ def main() -> None:
     print(f"Device: {device}")
     print(f"Network: {candidate.NUM_BLOCKS} SE-residual blocks x {candidate.NUM_FILTERS} filters")
     print(f"Self-play: {cfg.self_play_games} games ({cfg.parallel_games} in parallel) x {cfg.mcts_simulations} sims")
+    if cfg.use_gumbel:
+        print(f"Search: Gumbel AlphaZero (max_considered={cfg.gumbel_max_considered}, "
+              f"c_visit={cfg.gumbel_c_visit:g}, c_scale={cfg.gumbel_c_scale:g})")
+    else:
+        print(f"Search: PUCT (c_puct={cfg.c_puct:g}, fpu_reduction={cfg.fpu_reduction:g}, "
+              f"tree_reuse={cfg.use_tree_reuse})")
     print(f"Value target: {cfg.value_target_blend:.2f}*outcome + {1.0 - cfg.value_target_blend:.2f}*root_Q")
     print(f"Arena: {cfg.arena_games} games x {cfg.mcts_simulations} sims, "
           f"{cfg.arena_opening_plies} random opening plies, promote at score >= {cfg.arena_threshold:.0f}%")
@@ -446,6 +482,12 @@ def main() -> None:
             opening_plies=cfg.opening_plies,
             device=cfg.device,
             value_target_blend=cfg.value_target_blend,
+            fpu_reduction=cfg.fpu_reduction,
+            use_tree_reuse=cfg.use_tree_reuse,
+            use_gumbel=cfg.use_gumbel,
+            gumbel_max_considered=cfg.gumbel_max_considered,
+            gumbel_c_visit=cfg.gumbel_c_visit,
+            gumbel_c_scale=cfg.gumbel_c_scale,
         )
         replay_buffer.append(new_samples)
 

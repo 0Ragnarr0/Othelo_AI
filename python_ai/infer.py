@@ -27,6 +27,9 @@ def main() -> None:
     parser.add_argument("--best-model", default="python_ai/nn_best.pt")
     parser.add_argument("--use-best", action="store_true")
     parser.add_argument("--simulations", type=int, default=400)
+    parser.add_argument("--fpu-reduction", type=float, default=0.2)
+    parser.add_argument("--use-gumbel", action="store_true",
+                        help="Use Gumbel AlphaZero search instead of PUCT.")
     args = parser.parse_args()
 
     model_path = Path(args.best_model if args.use_best else args.model)
@@ -56,6 +59,8 @@ def main() -> None:
             c_puct=1.5,
             dirichlet_alpha=0.3,
             dirichlet_epsilon=0.0,
+            fpu_reduction=max(0.0, args.fpu_reduction),
+            use_gumbel=args.use_gumbel,
         ),
         device=device,
         add_root_noise=False,
