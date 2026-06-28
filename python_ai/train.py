@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Deque, Dict, List, Tuple
 
 import torch
+import torch._dynamo  # noqa: F401  (registers torch._dynamo for suppress_errors below)
 import torch.nn.functional as F
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -23,30 +25,40 @@ from bitboard import (  # noqa: E402
     EMPTY,
     WHITE,
     apply_move,
-    approximate_stable_ratio,
-    corner_count,
-    encode_state_planes,
     initial_position,
     legal_moves,
     opponent,
-    symmetry_augment_sample,
-    terminal,
     winner,
 )
 from mcts import MCTSConfig, run_mcts  # noqa: E402
-from nn_model import create_model, load_model, save_model  # noqa: E402
+from nn_model import autocast_context, create_model, load_model, save_model  # noqa: E402
+from self_play import run_parallel_self_play  # noqa: E402
+
+# Type alias for a single training sample
+Sample = Tuple[List[List[List[float]]], List[float], float]
 
 
 @dataclass
 class TrainingConfig:
     iterations: int
     self_play_games: int
+    parallel_games: int         # games played simultaneously (batched NN evals)
     mcts_simulations: int
+    opening_plies: int          # plies of stochastic move sampling per game
+    c_puct: float
+    dirichlet_alpha: float
+    dirichlet_epsilon: float
     arena_games: int
+    arena_opening_plies: int    # random opening plies per arena game (diversity)
+    value_target_blend: float   # value target = blend*outcome + (1-blend)*root_Q
     batch_size: int
     epochs: int
     learning_rate: float
+    lr_min: float
     l2: float
+    grad_clip: float
+    replay_window: int          # keep samples from this many past iterations
+    arena_threshold: float      # win-rate % needed to promote candidate
     model_path: Path
     best_model_path: Path
     report_path: Path
@@ -58,159 +70,41 @@ def soft_cross_entropy(logits: torch.Tensor, target_prob: torch.Tensor) -> torch
     return -(target_prob * F.log_softmax(logits, dim=1)).sum(dim=1).mean()
 
 
-def sample_from_policy(policy: List[float]) -> int:
-    total = sum(policy)
-    if total <= 0.0:
-        return int(max(range(len(policy)), key=lambda i: policy[i]))
-
-    r = random.random() * total
-    c = 0.0
-    for i, p in enumerate(policy):
-        c += p
-        if c >= r:
-            return i
-    return len(policy) - 1
-
-
-def value_target_for_winner(w: int, player_to_move: int) -> float:
-    if w == EMPTY:
-        return 0.0
-    return 1.0 if w == player_to_move else -1.0
-
-
-def self_play_one_game(model: torch.nn.Module, cfg: TrainingConfig) -> Tuple[List[Tuple[List[List[List[float]]], List[float], float]], Dict[str, float]]:
-    black_bits, white_bits = initial_position()
-    to_play = BLACK
-    consecutive_passes = 0
-    ply = 0
-
-    raw_samples: List[Tuple[List[List[List[float]]], List[float], int]] = []
-
-    while consecutive_passes < 2:
-        legal = legal_moves(black_bits, white_bits, to_play)
-        if not legal:
-            consecutive_passes += 1
-            to_play = opponent(to_play)
-            continue
-
-        consecutive_passes = 0
-        policy_target, best_move = run_mcts(
-            model=model,
-            black_bits=black_bits,
-            white_bits=white_bits,
-            to_play=to_play,
-            config=MCTSConfig(
-                simulations=cfg.mcts_simulations,
-                c_puct=1.5,
-                dirichlet_alpha=0.3,
-                dirichlet_epsilon=0.25,
-            ),
-            device=cfg.device,
-            add_root_noise=True,
-        )
-
-        # Higher exploration in opening, then greedy by visits.
-        if ply < 16:
-            chosen_move = sample_from_policy(policy_target)
-            if chosen_move not in legal:
-                chosen_move = best_move
-        else:
-            chosen_move = best_move
-
-        state_planes = encode_state_planes(black_bits, white_bits, to_play)
-        raw_samples.append((state_planes, policy_target, to_play))
-
-        applied = apply_move(black_bits, white_bits, chosen_move, to_play)
-        if applied is None:
-            break
-
-        black_bits, white_bits = applied
-        to_play = opponent(to_play)
-        ply += 1
-
-        if terminal(black_bits, white_bits):
-            break
-
-    w = winner(black_bits, white_bits)
-    samples: List[Tuple[List[List[List[float]]], List[float], float]] = []
-    for planes, policy, sample_player in raw_samples:
-        v = value_target_for_winner(w, sample_player)
-        samples.extend(symmetry_augment_sample(planes, policy, v))
-
-    corners_black = corner_count(black_bits, white_bits, BLACK)
-    corners_white = corner_count(black_bits, white_bits, WHITE)
-    corner_occupancy = max(corners_black, corners_white) / 4.0
-    stable_ratio = approximate_stable_ratio(black_bits, white_bits)
-
-    metrics = {
-        "plies": float(max(1, ply)),
-        "winner": float(w),
-        "corner_occupancy": corner_occupancy,
-        "stable_ratio": stable_ratio,
-    }
-    return samples, metrics
-
-
-def run_self_play(model: torch.nn.Module, cfg: TrainingConfig) -> Tuple[List[Tuple[List[List[List[float]]], List[float], float]], Dict[str, float]]:
-    all_samples: List[Tuple[List[List[List[float]]], List[float], float]] = []
-    total_plies = 0.0
-    draws = 0
-    corner_sum = 0.0
-    stable_sum = 0.0
-
-    for _ in range(cfg.self_play_games):
-        samples, metrics = self_play_one_game(model, cfg)
-        all_samples.extend(samples)
-        total_plies += metrics["plies"]
-        corner_sum += metrics["corner_occupancy"]
-        stable_sum += metrics["stable_ratio"]
-        if int(metrics["winner"]) == EMPTY:
-            draws += 1
-
-    stats = {
-        "games": float(cfg.self_play_games),
-        "avg_game_length": total_plies / max(1, cfg.self_play_games),
-        "draw_rate": (100.0 * draws) / max(1, cfg.self_play_games),
-        "corner_occupancy_rate": (100.0 * corner_sum) / max(1, cfg.self_play_games),
-        "stability_ratio": (100.0 * stable_sum) / max(1, cfg.self_play_games),
-    }
-    return all_samples, stats
-
-
 def train_network(
     model: torch.nn.Module,
-    samples: List[Tuple[List[List[List[float]]], List[float], float]],
+    samples: List[Sample],
     cfg: TrainingConfig,
+    optimizer: torch.optim.Optimizer,
 ) -> Dict[str, float]:
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
-    random.shuffle(samples)
-
     losses = {"policy": 0.0, "value": 0.0, "total": 0.0}
     batches = 0
 
     for _ in range(cfg.epochs):
         random.shuffle(samples)
         for start in range(0, len(samples), cfg.batch_size):
-            batch = samples[start:start + cfg.batch_size]
+            batch = samples[start : start + cfg.batch_size]
             if not batch:
                 continue
 
-            states = torch.tensor([item[0] for item in batch], dtype=torch.float32, device=cfg.device)
-            target_policy = torch.tensor([item[1] for item in batch], dtype=torch.float32, device=cfg.device)
-            target_value = torch.tensor([[item[2]] for item in batch], dtype=torch.float32, device=cfg.device)
+            states = torch.tensor(
+                [item[0] for item in batch], dtype=torch.float32, device=cfg.device
+            )
+            target_policy = torch.tensor(
+                [item[1] for item in batch], dtype=torch.float32, device=cfg.device
+            )
+            target_value = torch.tensor(
+                [[item[2]] for item in batch], dtype=torch.float32, device=cfg.device
+            )
 
-            logits, values = model(states)
-            p_loss = soft_cross_entropy(logits, target_policy)
-            v_loss = F.mse_loss(values, target_value)
-
-            l2_term = torch.tensor(0.0, device=cfg.device)
-            for p in model.parameters():
-                l2_term = l2_term + (p * p).sum()
-
-            total = p_loss + v_loss + (cfg.l2 * l2_term)
+            with autocast_context(cfg.device):
+                logits, values = model(states)
+                p_loss = soft_cross_entropy(logits, target_policy)
+                v_loss = F.mse_loss(values, target_value)
+                total = p_loss + v_loss
 
             optimizer.zero_grad()
-            total.backward()
+            total.backward()  # bf16 needs no GradScaler
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimizer.step()
 
             losses["policy"] += float(p_loss.item())
@@ -223,10 +117,19 @@ def train_network(
     return losses
 
 
-def play_match(candidate: torch.nn.Module, best: torch.nn.Module, cfg: TrainingConfig, candidate_black: bool) -> int:
+def play_match(
+    candidate: torch.nn.Module,
+    best: torch.nn.Module,
+    cfg: TrainingConfig,
+    candidate_black: bool,
+) -> int:
     black_bits, white_bits = initial_position()
     to_play = BLACK
     consecutive_passes = 0
+    # Full search strength for an accurate gate; arena is a small fraction of
+    # self-play cost, so there is no reason to weaken it.
+    arena_sims = cfg.mcts_simulations
+    ply = 0
 
     while consecutive_passes < 2:
         legal = legal_moves(black_bits, white_bits, to_play)
@@ -236,33 +139,55 @@ def play_match(candidate: torch.nn.Module, best: torch.nn.Module, cfg: TrainingC
             continue
 
         consecutive_passes = 0
-        model = candidate if (candidate_black and to_play == BLACK) or ((not candidate_black) and to_play == WHITE) else best
-        _, move = run_mcts(
-            model=model,
-            black_bits=black_bits,
-            white_bits=white_bits,
-            to_play=to_play,
-            config=MCTSConfig(simulations=max(20, cfg.mcts_simulations // 2), c_puct=1.5, dirichlet_alpha=0.3, dirichlet_epsilon=0.0),
-            device=cfg.device,
-            add_root_noise=False,
-        )
+
+        # Arena MCTS is deterministic (no Dirichlet noise, greedy move choice), so
+        # without opening variety every game would be identical and "N games" would
+        # really be 2 outcomes repeated. Playing the first few plies with random
+        # legal moves diversifies the games so the promotion gate is statistically
+        # meaningful. Both sides randomize symmetrically, so it stays a fair test.
+        if ply < cfg.arena_opening_plies:
+            move = random.choice(legal)
+        else:
+            is_candidate = (candidate_black and to_play == BLACK) or (
+                (not candidate_black) and to_play == WHITE
+            )
+            model = candidate if is_candidate else best
+            _, move = run_mcts(
+                model=model,
+                black_bits=black_bits,
+                white_bits=white_bits,
+                to_play=to_play,
+                config=MCTSConfig(
+                    simulations=arena_sims,
+                    c_puct=cfg.c_puct,
+                    dirichlet_alpha=cfg.dirichlet_alpha,
+                    dirichlet_epsilon=0.0,
+                ),
+                device=cfg.device,
+                add_root_noise=False,
+            )
 
         applied = apply_move(black_bits, white_bits, move, to_play)
         if applied is None:
             break
         black_bits, white_bits = applied
         to_play = opponent(to_play)
+        ply += 1
 
     return winner(black_bits, white_bits)
 
 
-def arena_evaluate(candidate: torch.nn.Module, best: torch.nn.Module, cfg: TrainingConfig) -> Dict[str, float]:
+def arena_evaluate(
+    candidate: torch.nn.Module,
+    best: torch.nn.Module,
+    cfg: TrainingConfig,
+) -> Dict[str, float]:
     wins = 0
     losses = 0
     draws = 0
 
     for game_idx in range(cfg.arena_games):
-        candidate_black = (game_idx % 2 == 0)
+        candidate_black = game_idx % 2 == 0
         w = play_match(candidate, best, cfg, candidate_black)
 
         if w == EMPTY:
@@ -272,13 +197,32 @@ def arena_evaluate(candidate: torch.nn.Module, best: torch.nn.Module, cfg: Train
         else:
             losses += 1
 
-    win_rate = (100.0 * wins) / max(1, cfg.arena_games)
+    games = max(1, cfg.arena_games)
+    win_rate = (100.0 * wins) / games
+    # Promotion uses match score (a draw counts as half a win) - the standard,
+    # lower-variance measure of relative strength. Counting only outright wins
+    # would reject an equal-or-better model that draws a lot of games.
+    score_rate = (100.0 * (wins + 0.5 * draws)) / games
     return {
         "wins": float(wins),
         "losses": float(losses),
         "draws": float(draws),
         "win_rate": win_rate,
+        "score_rate": score_rate,
     }
+
+
+def cosine_lr(lr_max: float, lr_min: float, iteration: int, total: int) -> float:
+    """Cosine annealing from lr_max down to lr_min over `total` iterations."""
+    if total <= 1:
+        return lr_max
+    t = min(iteration - 1, total - 1)
+    return lr_min + 0.5 * (lr_max - lr_min) * (1.0 + math.cos(math.pi * t / (total - 1)))
+
+
+def set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
+    for group in optimizer.param_groups:
+        group["lr"] = lr
 
 
 def load_state(path: Path) -> Dict[str, int]:
@@ -303,10 +247,13 @@ def append_report(
     losses: Dict[str, float],
     arena: Dict[str, float],
     best_saved: bool,
+    current_lr: float,
+    replay_size: int,
 ) -> None:
     cfg.report_path.parent.mkdir(parents=True, exist_ok=True)
     with cfg.report_path.open("a", encoding="utf-8") as out:
         out.write("======================================================\n")
+        out.write(f"Iteration {iteration} | LR: {current_lr:.2e} | Replay buffer: {replay_size:,} samples\n")
         out.write(f"[DATA]  Self-Play Games: {cfg.self_play_games:,} (Total: {total_games:,})\n")
         out.write(
             f"[DATA]  Avg Game Length: {data_stats['avg_game_length']:.2f} moves | Draw Rate: {data_stats['draw_rate']:.2f}%\n"
@@ -318,29 +265,57 @@ def append_report(
             f"[LOSS]  Total: {losses['total']:.4f} | Policy Loss: {losses['policy']:.4f} | Value Loss: {losses['value']:.4f}\n"
         )
         out.write(
-            f"[EVAL]  Arena Test vs Iteration {max(0, iteration - 1)}: {int(arena['wins'])} Wins / {int(arena['losses'])} Losses / {int(arena['draws'])} Draws\n"
+            f"[EVAL]  Arena Test vs best: {int(arena['wins'])} Wins / {int(arena['losses'])} Losses / {int(arena['draws'])} Draws\n"
         )
-        line = f"[EVAL]  Candidate Win Rate: {arena['win_rate']:.2f}%"
+        line = f"[EVAL]  Candidate Score: {arena['score_rate']:.2f}% (raw win rate {arena['win_rate']:.2f}%)"
         if best_saved:
             line += " --> NEW BEST MODEL SAVED!"
         out.write(line + "\n")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Deep RL style Othello training (MCTS + policy/value network)")
+    parser = argparse.ArgumentParser(
+        description="Deep RL style Othello training (MCTS + residual policy/value network)"
+    )
     parser.add_argument("--iterations", type=int, default=1)
-    parser.add_argument("--self-play-games", type=int, default=200)
-    parser.add_argument("--mcts-simulations", type=int, default=80)
-    parser.add_argument("--arena-games", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--self-play-games", type=int, default=512)
+    parser.add_argument("--parallel-games", type=int, default=512,
+                        help="Games played simultaneously; larger = better GPU use (more memory)")
+    parser.add_argument("--mcts-simulations", type=int, default=800)
+    parser.add_argument("--opening-plies", type=int, default=16,
+                        help="Plies of stochastic (visit-proportional) move sampling per game")
+    parser.add_argument("--c-puct", type=float, default=1.5)
+    parser.add_argument("--dirichlet-alpha", type=float, default=0.3)
+    parser.add_argument("--dirichlet-epsilon", type=float, default=0.25)
+    parser.add_argument("--arena-games", type=int, default=40,
+                        help="Arena games per iteration. More = a less noisy, more "
+                             "trustworthy promotion decision (cheap relative to self-play).")
+    parser.add_argument("--arena-opening-plies", type=int, default=6,
+                        help="Random opening plies per arena game. Arena MCTS is otherwise "
+                             "deterministic, so this is what makes the games distinct and the "
+                             "win rate statistically meaningful.")
+    parser.add_argument("--value-target-blend", type=float, default=0.5,
+                        help="Value target = blend*game_outcome + (1-blend)*MCTS_root_value. "
+                             "1.0 = pure outcome (AlphaZero); lower cuts target variance "
+                             "(KataGo-style). 0.5 is a safe, well-tested middle.")
+    parser.add_argument("--batch-size", type=int, default=512)
+    # With a replay buffer, 1 pass/iter means each sample is reused ~replay_window
+    # times over its lifetime. More epochs over the buffer overfits to self-play targets.
+    parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--l2", type=float, default=1e-6)
+    parser.add_argument("--lr-min", type=float, default=1e-5)
+    parser.add_argument("--l2", type=float, default=1e-4)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument("--replay-window", type=int, default=10,
+                        help="Number of past iterations to keep in replay buffer")
+    parser.add_argument("--arena-threshold", type=float, default=55.0)
     parser.add_argument("--model", default="python_ai/nn_latest.pt")
     parser.add_argument("--best-model", default="python_ai/nn_best.pt")
     parser.add_argument("--report", default="training_report.md")
     parser.add_argument("--state", default="python_ai/training_state.json")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--compile", action="store_true",
+                        help="Enable torch.compile (recommended on Linux GPU; falls back to eager if unavailable)")
     return parser.parse_args()
 
 
@@ -352,19 +327,65 @@ def resolve_device(name: str) -> torch.device:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def maybe_compile(model: torch.nn.Module, enabled: bool, device: torch.device) -> torch.nn.Module:
+    """Wrap with torch.compile when requested. Returns the original model on any
+    failure (e.g. native Windows / missing C++ compiler) so training still runs.
+
+    torch.compile is lazy, so we force a warmup forward pass here to surface
+    platform failures now and fall back cleanly instead of crashing mid-run.
+    """
+    if not enabled:
+        return model
+    try:
+        compiled = torch.compile(model, dynamic=True)
+        was_training = model.training
+        model.eval()
+        with torch.no_grad(), autocast_context(device):
+            compiled(torch.zeros(1, 3, 8, 8, device=device))  # trigger lazy compile now
+        model.train(was_training)
+    except Exception as exc:  # platform dependent; eager fallback keeps training working
+        print(f"torch.compile unavailable, using eager model: {exc}")
+        return model
+
+    # Compilation works here; guard the long run so a rare per-shape graph break
+    # falls back to eager instead of killing a multi-hour job.
+    try:
+        torch._dynamo.config.suppress_errors = True
+    except Exception:
+        pass
+    print("torch.compile enabled (dynamic shapes).")
+    return compiled
+
+
 def main() -> None:
     args = parse_args()
     device = resolve_device(args.device)
 
+    if device.type == "cuda":
+        # Allow TF32 for the fp32 ops that bf16 autocast leaves in fp32.
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cudnn.allow_tf32 = True
+
     cfg = TrainingConfig(
         iterations=max(1, args.iterations),
         self_play_games=max(1, args.self_play_games),
+        parallel_games=max(1, args.parallel_games),
         mcts_simulations=max(4, args.mcts_simulations),
+        opening_plies=max(0, args.opening_plies),
+        c_puct=args.c_puct,
+        dirichlet_alpha=args.dirichlet_alpha,
+        dirichlet_epsilon=args.dirichlet_epsilon,
         arena_games=max(2, args.arena_games),
+        arena_opening_plies=max(0, args.arena_opening_plies),
+        value_target_blend=min(1.0, max(0.0, args.value_target_blend)),
         batch_size=max(16, args.batch_size),
         epochs=max(1, args.epochs),
         learning_rate=max(1e-6, args.lr),
+        lr_min=max(0.0, args.lr_min),
         l2=max(0.0, args.l2),
+        grad_clip=max(0.1, args.grad_clip),
+        replay_window=max(1, args.replay_window),
+        arena_threshold=args.arena_threshold,
         model_path=Path(args.model),
         best_model_path=Path(args.best_model),
         report_path=Path(args.report),
@@ -380,23 +401,68 @@ def main() -> None:
     if not best_meta:
         best.load_state_dict(candidate.state_dict())
 
+    # Persistent optimizer so momentum/Adam state accumulates across iterations.
+    optimizer = torch.optim.Adam(candidate.parameters(), lr=cfg.learning_rate, weight_decay=cfg.l2)
+
+    # Compiled views are used for forward passes; the original (uncompiled) modules
+    # are kept for save/load/promotion so checkpoints have clean state_dict keys.
+    # They share parameter tensors, so weight updates are visible to both.
+    candidate_fwd = maybe_compile(candidate, args.compile, device)
+    best_fwd = maybe_compile(best, args.compile, device)
+
     state = load_state(cfg.state_path)
     iteration_base = int(state.get("iteration", 0))
     total_games = int(state.get("total_games", 0))
 
+    # Sliding replay buffer: each entry is one iteration's worth of samples.
+    replay_buffer: Deque[List[Sample]] = collections.deque(maxlen=cfg.replay_window)
+
     print(f"Device: {device}")
+    print(f"Network: {candidate.NUM_BLOCKS} SE-residual blocks x {candidate.NUM_FILTERS} filters")
+    print(f"Self-play: {cfg.self_play_games} games ({cfg.parallel_games} in parallel) x {cfg.mcts_simulations} sims")
+    print(f"Value target: {cfg.value_target_blend:.2f}*outcome + {1.0 - cfg.value_target_blend:.2f}*root_Q")
+    print(f"Arena: {cfg.arena_games} games x {cfg.mcts_simulations} sims, "
+          f"{cfg.arena_opening_plies} random opening plies, promote at score >= {cfg.arena_threshold:.0f}%")
     print("Starting deep RL training...")
 
     for local_iter in range(1, cfg.iterations + 1):
         iteration = iteration_base + local_iter
         t0 = time.time()
 
-        samples, data_stats = run_self_play(candidate, cfg)
-        losses = train_network(candidate, samples, cfg)
-        arena = arena_evaluate(candidate, best, cfg)
+        # --- Cosine LR schedule ---
+        current_lr = cosine_lr(cfg.learning_rate, cfg.lr_min, local_iter, cfg.iterations)
+        set_lr(optimizer, current_lr)
+
+        # --- Self-play (batched, many games in parallel) ---
+        candidate_fwd.eval()
+        new_samples, data_stats = run_parallel_self_play(
+            model=candidate_fwd,
+            total_games=cfg.self_play_games,
+            parallel_games=cfg.parallel_games,
+            simulations=cfg.mcts_simulations,
+            c_puct=cfg.c_puct,
+            dirichlet_alpha=cfg.dirichlet_alpha,
+            dirichlet_epsilon=cfg.dirichlet_epsilon,
+            opening_plies=cfg.opening_plies,
+            device=cfg.device,
+            value_target_blend=cfg.value_target_blend,
+        )
+        replay_buffer.append(new_samples)
+
+        # Train on all samples in the replay buffer.
+        all_samples: List[Sample] = [s for batch in replay_buffer for s in batch]
+
+        # --- Training ---
+        candidate_fwd.train()
+        losses = train_network(candidate_fwd, all_samples, cfg, optimizer)
+
+        # --- Arena ---
+        candidate_fwd.eval()
+        best_fwd.eval()
+        arena = arena_evaluate(candidate_fwd, best_fwd, cfg)
 
         best_saved = False
-        if arena["win_rate"] >= 55.0:
+        if arena["score_rate"] >= cfg.arena_threshold:
             best.load_state_dict(candidate.state_dict())
             save_model(cfg.best_model_path, best, metadata={"iteration": iteration})
             best_saved = True
@@ -414,13 +480,16 @@ def main() -> None:
             losses=losses,
             arena=arena,
             best_saved=best_saved,
+            current_lr=current_lr,
+            replay_size=len(all_samples),
         )
 
         elapsed = time.time() - t0
-        print(f"Iteration {iteration} complete in {elapsed:.1f}s")
+        print(f"Iteration {iteration} | LR={current_lr:.2e} | {elapsed:.1f}s")
         print(
-            f"[LOSS] total={losses['total']:.4f}, policy={losses['policy']:.4f}, value={losses['value']:.4f} | "
-            f"[EVAL] win_rate={arena['win_rate']:.2f}%"
+            f"  [LOSS] total={losses['total']:.4f}, policy={losses['policy']:.4f}, value={losses['value']:.4f}"
+            f" | [EVAL] score={arena['score_rate']:.2f}% (win {arena['win_rate']:.2f}%)"
+            + (" BEST SAVED" if best_saved else "")
         )
 
     print(f"Saved latest model to {cfg.model_path}")

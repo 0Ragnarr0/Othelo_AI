@@ -18,6 +18,11 @@ from bitboard import (
     terminal,
     winner,
 )
+from nn_model import autocast_context
+
+# Sentinel move index for a forced pass (no legal move but game not over).
+# Real board squares are 0..63, so 64 is safe as a pass edge.
+PASS_MOVE = 64
 
 
 @dataclass
@@ -64,13 +69,20 @@ def _encode_tensor(black_bits: int, white_bits: int, to_play: int, device: torch
     return x
 
 
-def _evaluate_leaf(
+def _expand_priors_and_value(
     model: torch.nn.Module,
     black_bits: int,
     white_bits: int,
     to_play: int,
     device: torch.device,
 ) -> Tuple[Dict[int, float], float]:
+    """Return (child_priors, value) for the position at (black, white, to_play).
+
+    - value is always from `to_play`'s perspective.
+    - child_priors maps a move (or PASS_MOVE) to a prior probability.
+    - Terminal positions return ({}, terminal_value) with no children.
+    - Positions with no legal move (but not terminal) return ({PASS_MOVE: 1.0}, value).
+    """
     if terminal(black_bits, white_bits):
         w = winner(black_bits, white_bits)
         if w == EMPTY:
@@ -78,19 +90,17 @@ def _evaluate_leaf(
         return {}, 1.0 if w == to_play else -1.0
 
     legal = legal_moves(black_bits, white_bits, to_play)
-    if not legal:
-        # No move for side to play: pass with neutral prior and leaf value from opponent state.
-        opp = opponent(to_play)
-        priors, value = _evaluate_leaf(model, black_bits, white_bits, opp, device)
-        return priors, -value
 
-    with torch.no_grad():
+    with torch.no_grad(), autocast_context(device):
         x = _encode_tensor(black_bits, white_bits, to_play, device)
         policy_logits, value = model(x)
-
-    priors = _masked_priors(policy_logits[0], legal)
     leaf_value = float(value.item())
-    return priors, leaf_value
+
+    if not legal:
+        # Forced pass: single pass edge, board unchanged, opponent to move.
+        return {PASS_MOVE: 1.0}, leaf_value
+
+    return _masked_priors(policy_logits[0].float(), legal), leaf_value
 
 
 def _dirichlet_noise(size: int, alpha: float) -> List[float]:
@@ -103,6 +113,36 @@ def _dirichlet_noise(size: int, alpha: float) -> List[float]:
     return [s / total for s in samples]
 
 
+def _apply_edge(black_bits: int, white_bits: int, move: int, to_play: int):
+    """Traverse a tree edge. PASS_MOVE flips the side to move without changing the board."""
+    if move == PASS_MOVE:
+        return black_bits, white_bits, opponent(to_play)
+    applied = apply_move(black_bits, white_bits, move, to_play)
+    if applied is None:
+        return None
+    nb, nw = applied
+    return nb, nw, opponent(to_play)
+
+
+def _select_child(node: MCTSNode, c_puct: float) -> Tuple[int, MCTSNode]:
+    sqrt_parent = math.sqrt(max(1, node.visits))
+    best_score = -1e18
+    best_move = -1
+    best_child: MCTSNode | None = None
+    for move, child in node.children.items():
+        # child.value is from the child's (opponent's) perspective; negate it so
+        # that a high score corresponds to a good move for the current player.
+        q = -child.value
+        u = c_puct * child.prior * sqrt_parent / (1 + child.visits)
+        score = q + u
+        if score > best_score:
+            best_score = score
+            best_move = move
+            best_child = child
+    assert best_child is not None
+    return best_move, best_child
+
+
 def run_mcts(
     model: torch.nn.Module,
     black_bits: int,
@@ -113,7 +153,7 @@ def run_mcts(
     add_root_noise: bool,
 ) -> Tuple[List[float], int]:
     root = MCTSNode(prior=1.0, to_play=to_play)
-    priors, _ = _evaluate_leaf(model, black_bits, white_bits, to_play, device)
+    priors, _ = _expand_priors_and_value(model, black_bits, white_bits, to_play, device)
     for move, p in priors.items():
         root.children[move] = MCTSNode(prior=p, to_play=opponent(to_play))
 
@@ -131,36 +171,24 @@ def run_mcts(
         cur_to_play = to_play
         path: List[MCTSNode] = [node]
 
+        # Descend to a leaf (a node without children).
         while node.children:
-            sqrt_parent = math.sqrt(max(1, node.visits))
-            best_score = -1e18
-            best_move = -1
-            best_child = None
-            for move, child in node.children.items():
-                q = child.value
-                u = config.c_puct * child.prior * sqrt_parent / (1 + child.visits)
-                score = q + u
-                if score > best_score:
-                    best_score = score
-                    best_move = move
-                    best_child = child
-
-            assert best_child is not None
-            applied = apply_move(cur_black, cur_white, best_move, cur_to_play)
-            if applied is None:
-                # Should not happen for legal child, but guard against corrupt state.
+            move, child = _select_child(node, config.c_puct)
+            stepped = _apply_edge(cur_black, cur_white, move, cur_to_play)
+            if stepped is None:
+                # Guard against corrupt state; should not happen for legal edges.
                 break
-
-            cur_black, cur_white = applied
-            cur_to_play = opponent(cur_to_play)
-            node = best_child
+            cur_black, cur_white, cur_to_play = stepped
+            node = child
             path.append(node)
 
-        priors, leaf_value = _evaluate_leaf(model, cur_black, cur_white, cur_to_play, device)
-        if not terminal(cur_black, cur_white) and priors and not node.children:
+        # Expand the leaf and obtain its value (from cur_to_play's perspective).
+        priors, leaf_value = _expand_priors_and_value(model, cur_black, cur_white, cur_to_play, device)
+        if priors and not node.children:
             for move, p in priors.items():
                 node.children[move] = MCTSNode(prior=p, to_play=opponent(cur_to_play))
 
+        # Backpropagate, flipping perspective at each ply.
         value = leaf_value
         for visited in reversed(path):
             visited.visits += 1
@@ -171,7 +199,8 @@ def run_mcts(
     total_visits = sum(child.visits for child in root.children.values())
     if total_visits > 0:
         for move, child in root.children.items():
-            policy[move] = child.visits / total_visits
+            if move < 64:
+                policy[move] = child.visits / total_visits
 
     if not root.children:
         return policy, -1

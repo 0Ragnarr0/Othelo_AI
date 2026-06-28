@@ -14,6 +14,71 @@ DIRECTIONS = [
     (1, -1),  (1, 0),  (1, 1),
 ]
 
+# --- Bit-parallel move generation ---------------------------------------------
+# Bit i (i = row*8 + col) holds the square at (row, col); bit 0 is (0, 0).
+# Move generation and flips are computed with shift+mask "dumb7fill" style
+# operations: all eight rays for the whole board at once, instead of scanning
+# 64 squares x 8 directions in Python. Behaviour is identical to the previous
+# square-scanning implementation (verified by randomized self-play equivalence).
+FULL = (1 << 64) - 1
+_NOT_A = 0xFEFEFEFEFEFEFEFE  # every square except file A (col 0)
+_NOT_H = 0x7F7F7F7F7F7F7F7F  # every square except file H (col 7)
+
+
+def _e(x: int) -> int:   return (x << 1) & _NOT_A          # col + 1
+def _w(x: int) -> int:   return (x >> 1) & _NOT_H          # col - 1
+def _n(x: int) -> int:   return (x >> 8) & FULL            # row - 1
+def _s(x: int) -> int:   return (x << 8) & FULL            # row + 1
+def _ne(x: int) -> int:  return (x >> 7) & _NOT_A          # row - 1, col + 1
+def _nw(x: int) -> int:  return (x >> 9) & _NOT_H          # row - 1, col - 1
+def _se(x: int) -> int:  return (x << 9) & _NOT_A          # row + 1, col + 1
+def _sw(x: int) -> int:  return (x << 7) & _NOT_H          # row + 1, col - 1
+
+
+_SHIFTS = (_e, _w, _n, _s, _ne, _nw, _se, _sw)
+
+
+def _legal_mask(own: int, opp: int) -> int:
+    """Bitmask of every legal move for `own` against `opp`."""
+    empty = ~(own | opp) & FULL
+    moves = 0
+    for shift in _SHIFTS:
+        # Accumulate runs of opponent stones adjacent to our stones along the ray
+        # (a flanked run is at most 6 long on an 8-wide board).
+        t = shift(own) & opp
+        t |= shift(t) & opp
+        t |= shift(t) & opp
+        t |= shift(t) & opp
+        t |= shift(t) & opp
+        t |= shift(t) & opp
+        # One more step landing on an empty square is a legal placement.
+        moves |= shift(t) & empty
+    return moves
+
+
+def _flip_mask(own: int, opp: int, move_bit: int) -> int:
+    """Bitmask of opponent stones flipped if `own` plays `move_bit`."""
+    flips = 0
+    for shift in _SHIFTS:
+        captured = 0
+        cur = shift(move_bit)
+        while cur & opp:
+            captured |= cur
+            cur = shift(cur)
+        if captured and (cur & own):  # run is flanked by one of our stones
+            flips |= captured
+    return flips
+
+
+def _bits_to_indices(mask: int) -> List[int]:
+    """Set-bit positions of `mask`, ascending (matches old range(64) order)."""
+    out: List[int] = []
+    while mask:
+        lsb = mask & (-mask)
+        out.append(lsb.bit_length() - 1)
+        mask ^= lsb
+    return out
+
 
 def opponent(player: int) -> int:
     return WHITE if player == BLACK else BLACK
@@ -89,57 +154,37 @@ def to_compact(black_bits: int, white_bits: int) -> str:
 
 
 def collect_flips(black_bits: int, white_bits: int, move_index: int, player: int) -> List[int]:
-    if piece_at(black_bits, white_bits, move_index) != EMPTY:
+    move_bit = 1 << move_index
+    if (black_bits | white_bits) & move_bit:
         return []
-
-    row, col = index_to_rc(move_index)
-    enemy = opponent(player)
-    flips: List[int] = []
-
-    for dr, dc in DIRECTIONS:
-        r = row + dr
-        c = col + dc
-        line: List[int] = []
-
-        while in_bounds(r, c):
-            idx = rc_to_index(r, c)
-            cell = piece_at(black_bits, white_bits, idx)
-            if cell == enemy:
-                line.append(idx)
-                r += dr
-                c += dc
-                continue
-            if cell == player and line:
-                flips.extend(line)
-            break
-
-    return flips
+    own, opp = (black_bits, white_bits) if player == BLACK else (white_bits, black_bits)
+    return _bits_to_indices(_flip_mask(own, opp, move_bit))
 
 
 def legal_moves(black_bits: int, white_bits: int, player: int) -> List[int]:
-    moves: List[int] = []
-    occupied = black_bits | white_bits
-    for idx in range(SIZE * SIZE):
-        if occupied & (1 << idx):
-            continue
-        if collect_flips(black_bits, white_bits, idx, player):
-            moves.append(idx)
-    return moves
+    own, opp = (black_bits, white_bits) if player == BLACK else (white_bits, black_bits)
+    return _bits_to_indices(_legal_mask(own, opp))
 
 
 def apply_move(black_bits: int, white_bits: int, move_index: int, player: int) -> Tuple[int, int] | None:
-    flips = collect_flips(black_bits, white_bits, move_index, player)
+    move_bit = 1 << move_index
+    if (black_bits | white_bits) & move_bit:
+        return None
+    own, opp = (black_bits, white_bits) if player == BLACK else (white_bits, black_bits)
+    flips = _flip_mask(own, opp, move_bit)
     if not flips:
         return None
-
-    black_bits, white_bits = set_piece(black_bits, white_bits, move_index, player)
-    for idx in flips:
-        black_bits, white_bits = set_piece(black_bits, white_bits, idx, player)
-    return black_bits, white_bits
+    own |= move_bit | flips
+    opp &= ~flips
+    return (own, opp) if player == BLACK else (opp, own)
 
 
 def terminal(black_bits: int, white_bits: int) -> bool:
-    return not legal_moves(black_bits, white_bits, BLACK) and not legal_moves(black_bits, white_bits, WHITE)
+    if _legal_mask(black_bits, white_bits):
+        return False
+    if _legal_mask(white_bits, black_bits):
+        return False
+    return True
 
 
 def winner(black_bits: int, white_bits: int) -> int:
@@ -191,18 +236,12 @@ def approximate_stable_ratio(black_bits: int, white_bits: int) -> float:
 
 
 def encode_state_planes(black_bits: int, white_bits: int, to_play: int) -> List[List[List[float]]]:
-    own = [[0.0 for _ in range(SIZE)] for _ in range(SIZE)]
-    opp = [[0.0 for _ in range(SIZE)] for _ in range(SIZE)]
-    turn = [[1.0 if to_play == BLACK else 0.0 for _ in range(SIZE)] for _ in range(SIZE)]
+    own_bits, opp_bits = (black_bits, white_bits) if to_play == BLACK else (white_bits, black_bits)
+    turn_val = 1.0 if to_play == BLACK else 0.0
 
-    for idx in range(SIZE * SIZE):
-        row, col = index_to_rc(idx)
-        p = piece_at(black_bits, white_bits, idx)
-        if p == to_play:
-            own[row][col] = 1.0
-        elif p == opponent(to_play):
-            opp[row][col] = 1.0
-
+    own = [[float((own_bits >> (r * SIZE + c)) & 1) for c in range(SIZE)] for r in range(SIZE)]
+    opp = [[float((opp_bits >> (r * SIZE + c)) & 1) for c in range(SIZE)] for r in range(SIZE)]
+    turn = [[turn_val for _ in range(SIZE)] for _ in range(SIZE)]
     return [own, opp, turn]
 
 

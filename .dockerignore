@@ -11,3 +11,6 @@ gpp_err.txt
 cpp_app/othello_app.exe
 build
 .pytest_cache
+outputs
+*.exe
+*.pt

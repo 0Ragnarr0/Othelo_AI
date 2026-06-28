@@ -26,7 +26,7 @@ def main() -> None:
     parser.add_argument("--model", default="python_ai/nn_latest.pt")
     parser.add_argument("--best-model", default="python_ai/nn_best.pt")
     parser.add_argument("--use-best", action="store_true")
-    parser.add_argument("--simulations", type=int, default=120)
+    parser.add_argument("--simulations", type=int, default=400)
     args = parser.parse_args()
 
     model_path = Path(args.best_model if args.use_best else args.model)
