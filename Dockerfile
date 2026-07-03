@@ -25,12 +25,14 @@ VOLUME ["/outputs"]
 # network stays at the env defaults (256 filters x 20 blocks). Override any arg
 # at `docker run` time, and on CPU drop --parallel-games to ~1 or it will crawl.
 ENTRYPOINT ["/workspace/docker-entrypoint.sh"]
-CMD ["--iterations", "10", \
+CMD ["--use-gumbel", \
+     "--mcts-simulations", "100", \
+     "--gumbel-max-considered", "16", \
+     "--iterations", "50", \
+     "--lr-total-iterations", "50", \
+     "--no-arena", \
      "--self-play-games", "512", \
      "--parallel-games", "512", \
-     "--mcts-simulations", "800", \
-     "--arena-games", "40", \
-     "--arena-opening-plies", "6", \
      "--value-target-blend", "0.5", \
      "--epochs", "2", \
      "--batch-size", "512", \

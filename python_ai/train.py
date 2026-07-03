@@ -48,6 +48,8 @@ class TrainingConfig:
     c_puct: float
     dirichlet_alpha: float
     dirichlet_epsilon: float
+    lr_total_iterations: int    # cosine LR horizon in global iterations (resume-safe)
+    no_arena: bool              # skip arena + promotion gate; best tracks latest
     arena_games: int
     arena_opening_plies: int    # random opening plies per arena game (diversity)
     value_target_blend: float   # value target = blend*outcome + (1-blend)*root_Q
@@ -275,13 +277,16 @@ def append_report(
         out.write(
             f"[LOSS]  Total: {losses['total']:.4f} | Policy Loss: {losses['policy']:.4f} | Value Loss: {losses['value']:.4f}\n"
         )
-        out.write(
-            f"[EVAL]  Arena Test vs best: {int(arena['wins'])} Wins / {int(arena['losses'])} Losses / {int(arena['draws'])} Draws\n"
-        )
-        line = f"[EVAL]  Candidate Score: {arena['score_rate']:.2f}% (raw win rate {arena['win_rate']:.2f}%)"
-        if best_saved:
-            line += " --> NEW BEST MODEL SAVED!"
-        out.write(line + "\n")
+        if arena.get("skipped"):
+            out.write("[EVAL]  Arena skipped (no gating; best = latest model)\n")
+        else:
+            out.write(
+                f"[EVAL]  Arena Test vs best: {int(arena['wins'])} Wins / {int(arena['losses'])} Losses / {int(arena['draws'])} Draws\n"
+            )
+            line = f"[EVAL]  Candidate Score: {arena['score_rate']:.2f}% (raw win rate {arena['win_rate']:.2f}%)"
+            if best_saved:
+                line += " --> NEW BEST MODEL SAVED!"
+            out.write(line + "\n")
 
 
 def parse_args() -> argparse.Namespace:
@@ -289,6 +294,11 @@ def parse_args() -> argparse.Namespace:
         description="Deep RL style Othello training (MCTS + residual policy/value network)"
     )
     parser.add_argument("--iterations", type=int, default=1)
+    parser.add_argument("--lr-total-iterations", type=int, default=0,
+                        help="Horizon (in global iterations) the cosine LR anneals over. "
+                             "0 = use --iterations. Set to the full planned length so the "
+                             "schedule stays correct across pod restarts/resumes instead of "
+                             "sawtoothing back to the max LR each run.")
     parser.add_argument("--self-play-games", type=int, default=512)
     parser.add_argument("--parallel-games", type=int, default=512,
                         help="Games played simultaneously; larger = better GPU use (more memory)")
@@ -333,6 +343,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--replay-window", type=int, default=10,
                         help="Number of past iterations to keep in replay buffer")
     parser.add_argument("--arena-threshold", type=float, default=55.0)
+    parser.add_argument("--no-arena", action="store_true",
+                        help="Skip the candidate-vs-best arena and promotion gate. Modern "
+                             "AlphaZero does no gating: best simply tracks the latest model. "
+                             "Saves the arena's self-play games every iteration.")
     parser.add_argument("--model", default="python_ai/nn_latest.pt")
     parser.add_argument("--best-model", default="python_ai/nn_best.pt")
     parser.add_argument("--report", default="training_report.md")
@@ -399,6 +413,9 @@ def main() -> None:
         c_puct=args.c_puct,
         dirichlet_alpha=args.dirichlet_alpha,
         dirichlet_epsilon=args.dirichlet_epsilon,
+        lr_total_iterations=(args.lr_total_iterations if args.lr_total_iterations > 0
+                             else max(1, args.iterations)),
+        no_arena=args.no_arena,
         arena_games=max(2, args.arena_games),
         arena_opening_plies=max(0, args.arena_opening_plies),
         value_target_blend=min(1.0, max(0.0, args.value_target_blend)),
@@ -457,16 +474,21 @@ def main() -> None:
         print(f"Search: PUCT (c_puct={cfg.c_puct:g}, fpu_reduction={cfg.fpu_reduction:g}, "
               f"tree_reuse={cfg.use_tree_reuse})")
     print(f"Value target: {cfg.value_target_blend:.2f}*outcome + {1.0 - cfg.value_target_blend:.2f}*root_Q")
-    print(f"Arena: {cfg.arena_games} games x {cfg.mcts_simulations} sims, "
-          f"{cfg.arena_opening_plies} random opening plies, promote at score >= {cfg.arena_threshold:.0f}%")
+    print(f"LR: cosine {cfg.learning_rate:g} -> {cfg.lr_min:g} over {cfg.lr_total_iterations} iterations")
+    if cfg.no_arena:
+        print("Arena: disabled (no promotion gate; best = latest model each iteration)")
+    else:
+        print(f"Arena: {cfg.arena_games} games x {cfg.mcts_simulations} sims, "
+              f"{cfg.arena_opening_plies} random opening plies, promote at score >= {cfg.arena_threshold:.0f}%")
     print("Starting deep RL training...")
 
     for local_iter in range(1, cfg.iterations + 1):
         iteration = iteration_base + local_iter
         t0 = time.time()
 
-        # --- Cosine LR schedule ---
-        current_lr = cosine_lr(cfg.learning_rate, cfg.lr_min, local_iter, cfg.iterations)
+        # --- Cosine LR schedule (keyed to the global iteration so a resumed run
+        # continues the curve instead of jumping back to the max LR) ---
+        current_lr = cosine_lr(cfg.learning_rate, cfg.lr_min, iteration, cfg.lr_total_iterations)
         set_lr(optimizer, current_lr)
 
         # --- Self-play (batched, many games in parallel) ---
@@ -498,16 +520,22 @@ def main() -> None:
         candidate_fwd.train()
         losses = train_network(candidate_fwd, all_samples, cfg, optimizer)
 
-        # --- Arena ---
-        candidate_fwd.eval()
-        best_fwd.eval()
-        arena = arena_evaluate(candidate_fwd, best_fwd, cfg)
-
-        best_saved = False
-        if arena["score_rate"] >= cfg.arena_threshold:
+        # --- Arena (optional promotion gate) ---
+        if cfg.no_arena:
+            # No gating (modern AlphaZero): best simply follows the latest model.
             best.load_state_dict(candidate.state_dict())
             save_model(cfg.best_model_path, best, metadata={"iteration": iteration})
             best_saved = True
+            arena = {"wins": 0.0, "losses": 0.0, "draws": 0.0,
+                     "win_rate": 0.0, "score_rate": 0.0, "skipped": True}
+        else:
+            candidate_fwd.eval()
+            best_fwd.eval()
+            arena = arena_evaluate(candidate_fwd, best_fwd, cfg)
+            best_saved = arena["score_rate"] >= cfg.arena_threshold
+            if best_saved:
+                best.load_state_dict(candidate.state_dict())
+                save_model(cfg.best_model_path, best, metadata={"iteration": iteration})
 
         save_model(cfg.model_path, candidate, metadata={"iteration": iteration})
 
@@ -527,11 +555,15 @@ def main() -> None:
         )
 
         elapsed = time.time() - t0
+        if arena.get("skipped"):
+            eval_str = "arena skipped"
+        else:
+            eval_str = (f"score={arena['score_rate']:.2f}% (win {arena['win_rate']:.2f}%)"
+                        + (" BEST SAVED" if best_saved else ""))
         print(f"Iteration {iteration} | LR={current_lr:.2e} | {elapsed:.1f}s")
         print(
             f"  [LOSS] total={losses['total']:.4f}, policy={losses['policy']:.4f}, value={losses['value']:.4f}"
-            f" | [EVAL] score={arena['score_rate']:.2f}% (win {arena['win_rate']:.2f}%)"
-            + (" BEST SAVED" if best_saved else "")
+            f" | [EVAL] {eval_str}"
         )
 
     print(f"Saved latest model to {cfg.model_path}")
