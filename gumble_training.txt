@@ -1,0 +1,123 @@
+Iteration 1 | LR=1.00e-03 | 1568.9s
+  [LOSS] total=2.3974, policy=2.1691, value=0.2283 | [EVAL] score=95.00% (win 95.00%) BEST SAVED
+Iteration 2 | LR=9.70e-04 | 1596.6s
+  [LOSS] total=2.0981, policy=1.9024, value=0.1957 | [EVAL] score=95.00% (win 95.00%) BEST SAVED
+Iteration 3 | LR=8.84e-04 | 1654.4s
+  [LOSS] total=1.9821, policy=1.7989, value=0.1832 | [EVAL] score=78.75% (win 77.50%) BEST SAVED
+Iteration 4 | LR=7.53e-04 | 1765.6s
+[LOSS] total=1.8758, policy=1.7021, value=0.1737 | [EVAL] score=95.00% (win 95.00%) BEST SAVED
+Iteration 5 | LR=5.91e-04 | 1846.0s
+  [LOSS] total=1.7986, policy=1.6345, value=0.1641 | [EVAL] score=70.00% (win 70.00%) BEST SAVED
+Iteration 6 | LR=4.19e-04 | 1894.9s
+  [LOSS] total=1.7289, policy=1.5740, value=0.1549 | [EVAL] score=65.00% (win 62.50%) BEST SAVED
+Iteration 7 | LR=2.58e-04 | 1966.8s
+  [LOSS] total=1.6625, policy=1.5154, value=0.1471 | [EVAL] score=67.50% (win 67.50%) BEST SAVED
+Iteration 8 | LR=1.26e-04 | 2057.5s
+  [LOSS] total=1.5895, policy=1.4501, value=0.1394 | [EVAL] score=57.50% (win 55.00%) BEST SAVED
+Iteration 9 | LR=3.99e-05 | 2150.3s
+  [LOSS] total=1.5393, policy=1.4037, value=0.1356 | [EVAL] score=45.00% (win 45.00%)
+Iteration 10 | LR=1.00e-05 | 2265.9s
+  [LOSS] total=1.5117, policy=1.3737, value=0.1380 | [EVAL] score=55.00% (win 52.50%) BEST SAVED
+Saved latest model to /outputs/nn_latest.pt
+Saved best model to /outputs/nn_best.pt
+Iteration 11 | LR=1.00e-03 | 1727.2s
+  [LOSS] total=1.3935, policy=1.2180, value=0.1756 | [EVAL] score=53.75% (win 52.50%)
+Iteration 12 | LR=9.70e-04 | 1768.0s
+  [LOSS] total=1.3422, policy=1.1695, value=0.1727 | [EVAL] score=66.25% (win 65.00%) BEST SAVED
+
+
+Iteration 1 | LR: 1.00e-03 | Replay buffer: 245,680 samples
+[DATA]  Self-Play Games: 512 (Total: 512)
+[DATA]  Avg Game Length: 59.98 moves | Draw Rate: 3.71%
+[BEHAVIOR] Corner Occupancy Rate: 69.04% | Stability Ratio: 63.09%
+[LOSS]  Total: 2.3974 | Policy Loss: 2.1691 | Value Loss: 0.2283
+[EVAL]  Arena Test vs best: 38 Wins / 2 Losses / 0 Draws
+[EVAL]  Candidate Score: 95.00% (raw win rate 95.00%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 2 | LR: 9.70e-04 | Replay buffer: 491,200 samples
+[DATA]  Self-Play Games: 512 (Total: 1,024)
+[DATA]  Avg Game Length: 59.94 moves | Draw Rate: 1.17%
+[BEHAVIOR] Corner Occupancy Rate: 70.70% | Stability Ratio: 62.39%
+[LOSS]  Total: 2.0981 | Policy Loss: 1.9024 | Value Loss: 0.1957
+[EVAL]  Arena Test vs best: 38 Wins / 2 Losses / 0 Draws
+[EVAL]  Candidate Score: 95.00% (raw win rate 95.00%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 3 | LR: 8.84e-04 | Replay buffer: 736,768 samples
+[DATA]  Self-Play Games: 512 (Total: 1,536)
+[DATA]  Avg Game Length: 59.95 moves | Draw Rate: 1.17%
+[BEHAVIOR] Corner Occupancy Rate: 81.35% | Stability Ratio: 71.65%
+[LOSS]  Total: 1.9821 | Policy Loss: 1.7989 | Value Loss: 0.1832
+[EVAL]  Arena Test vs best: 31 Wins / 8 Losses / 1 Draws
+[EVAL]  Candidate Score: 78.75% (raw win rate 77.50%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 4 | LR: 7.53e-04 | Replay buffer: 982,424 samples
+[DATA]  Self-Play Games: 512 (Total: 2,048)
+[DATA]  Avg Game Length: 59.97 moves | Draw Rate: 1.17%
+[BEHAVIOR] Corner Occupancy Rate: 78.81% | Stability Ratio: 70.69%
+[LOSS]  Total: 1.8758 | Policy Loss: 1.7021 | Value Loss: 0.1737
+[EVAL]  Arena Test vs best: 38 Wins / 2 Losses / 0 Draws
+[EVAL]  Candidate Score: 95.00% (raw win rate 95.00%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 5 | LR: 5.91e-04 | Replay buffer: 1,228,016 samples
+[DATA]  Self-Play Games: 512 (Total: 2,560)
+[DATA]  Avg Game Length: 59.96 moves | Draw Rate: 1.17%
+[BEHAVIOR] Corner Occupancy Rate: 81.74% | Stability Ratio: 72.09%
+[LOSS]  Total: 1.7986 | Policy Loss: 1.6345 | Value Loss: 0.1641
+[EVAL]  Arena Test vs best: 28 Wins / 12 Losses / 0 Draws
+[EVAL]  Candidate Score: 70.00% (raw win rate 70.00%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 6 | LR: 4.19e-04 | Replay buffer: 1,472,624 samples
+[DATA]  Self-Play Games: 512 (Total: 3,072)
+[DATA]  Avg Game Length: 59.72 moves | Draw Rate: 2.34%
+[BEHAVIOR] Corner Occupancy Rate: 79.74% | Stability Ratio: 70.31%
+[LOSS]  Total: 1.7289 | Policy Loss: 1.5740 | Value Loss: 0.1549
+[EVAL]  Arena Test vs best: 25 Wins / 13 Losses / 2 Draws
+[EVAL]  Candidate Score: 65.00% (raw win rate 62.50%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 7 | LR: 2.58e-04 | Replay buffer: 1,718,224 samples
+[DATA]  Self-Play Games: 512 (Total: 3,584)
+[DATA]  Avg Game Length: 59.96 moves | Draw Rate: 3.12%
+[BEHAVIOR] Corner Occupancy Rate: 79.69% | Stability Ratio: 70.56%
+[LOSS]  Total: 1.6625 | Policy Loss: 1.5154 | Value Loss: 0.1471
+[EVAL]  Arena Test vs best: 27 Wins / 13 Losses / 0 Draws
+[EVAL]  Candidate Score: 67.50% (raw win rate 67.50%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 8 | LR: 1.26e-04 | Replay buffer: 1,963,848 samples
+[DATA]  Self-Play Games: 512 (Total: 4,096)
+[DATA]  Avg Game Length: 59.97 moves | Draw Rate: 3.12%
+[BEHAVIOR] Corner Occupancy Rate: 79.49% | Stability Ratio: 71.09%
+[LOSS]  Total: 1.5895 | Policy Loss: 1.4501 | Value Loss: 0.1394
+[EVAL]  Arena Test vs best: 22 Wins / 16 Losses / 2 Draws
+[EVAL]  Candidate Score: 57.50% (raw win rate 55.00%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 9 | LR: 3.99e-05 | Replay buffer: 2,209,072 samples
+[DATA]  Self-Play Games: 512 (Total: 4,608)
+[DATA]  Avg Game Length: 59.87 moves | Draw Rate: 0.98%
+[BEHAVIOR] Corner Occupancy Rate: 77.54% | Stability Ratio: 70.57%
+[LOSS]  Total: 1.5393 | Policy Loss: 1.4037 | Value Loss: 0.1356
+[EVAL]  Arena Test vs best: 18 Wins / 22 Losses / 0 Draws
+[EVAL]  Candidate Score: 45.00% (raw win rate 45.00%)
+======================================================
+Iteration 10 | LR: 1.00e-05 | Replay buffer: 2,454,712 samples
+[DATA]  Self-Play Games: 512 (Total: 5,120)
+[DATA]  Avg Game Length: 59.97 moves | Draw Rate: 2.73%
+[BEHAVIOR] Corner Occupancy Rate: 76.46% | Stability Ratio: 69.51%
+[LOSS]  Total: 1.5117 | Policy Loss: 1.3737 | Value Loss: 0.1380
+[EVAL]  Arena Test vs best: 21 Wins / 17 Losses / 2 Draws
+[EVAL]  Candidate Score: 55.00% (raw win rate 52.50%) --> NEW BEST MODEL SAVED!
+======================================================
+Iteration 11 | LR: 1.00e-03 | Replay buffer: 245,688 samples
+[DATA]  Self-Play Games: 512 (Total: 5,632)
+[DATA]  Avg Game Length: 59.98 moves | Draw Rate: 1.95%
+[BEHAVIOR] Corner Occupancy Rate: 77.54% | Stability Ratio: 69.59%
+[LOSS]  Total: 1.3935 | Policy Loss: 1.2180 | Value Loss: 0.1756
+[EVAL]  Arena Test vs best: 21 Wins / 18 Losses / 1 Draws
+[EVAL]  Candidate Score: 53.75% (raw win rate 52.50%)
+======================================================
+Iteration 12 | LR: 9.70e-04 | Replay buffer: 491,280 samples
+[DATA]  Self-Play Games: 512 (Total: 6,144)
+[DATA]  Avg Game Length: 59.96 moves | Draw Rate: 2.54%
+[BEHAVIOR] Corner Occupancy Rate: 75.15% | Stability Ratio: 69.16%
+[LOSS]  Total: 1.3422 | Policy Loss: 1.1695 | Value Loss: 0.1727
+[EVAL]  Arena Test vs best: 26 Wins / 13 Losses / 1 Draws
+[EVAL]  Candidate Score: 66.25% (raw win rate 65.00%) --> NEW BEST MODEL SAVED!
